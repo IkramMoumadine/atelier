@@ -1,0 +1,20 @@
+
+# Gros fichiers de données
+data/PEMS07/data.npy
+data/PEMS07/*.npy
+data/METR-LA/metr-la.h5
+data/METR-LA/*.h5
+
+# Environnement virtuel complet (trop lourd)
+traffic_env/
+venv/
+.venv/
+
+# Modèles PyTorch sauvegardés
+results/**/*.pt
+results/**/*.pth
+
+# Fichiers Python compilés
+__pycache__/
+*.pyc
+*.pyo
