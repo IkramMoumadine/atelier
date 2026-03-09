@@ -18,3 +18,5 @@ results/**/*.pth
 __pycache__/
 *.pyc
 *.pyo
+
+data/PEMS07/PEMS07_signal.npz
