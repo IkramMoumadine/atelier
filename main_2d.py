@@ -10,7 +10,7 @@ Fichiers à placer :
 Points d'alignement avec main.py (CNN 1D) :
   ✅ Capteur         : 13
   ✅ Données         : 28224 timestamps complets, 883 capteurs
-  ✅ T_IN            : 288 pas (1 journée)
+  ✅ T_IN            : 12 pas (1 heure)
   ✅ T_OUT           : 1 pas (5 min)
   ✅ Features        : vitesse + sin/cos heure + sin/cos jour (5 canaux)
   ✅ Normalisation   : MinMax par capteur, fit sur train uniquement
@@ -18,16 +18,16 @@ Points d'alignement avec main.py (CNN 1D) :
   ✅ Loss            : L1Loss (MAE)
   ✅ Optimizer       : Adam lr=1e-3, weight_decay=1e-5
   ✅ Scheduler       : ReduceLROnPlateau factor=0.5, patience=5
-  ✅ Early stopping  : patience=15
-  ✅ Epochs max      : 100
+  ✅ Early stopping  : patience=10      ✅ uniformisé
+  ✅ Epochs max      : 50               ✅ uniformisé
   ✅ Batch size      : 64
   ✅ Residual learn  : prédit delta, return last_val + delta
   ✅ Seed            : 42
   ✅ Métriques       : RMSE, MAE, MAPE, R², classification trafic
 
 Différence unique — architecture :
-  CNN 1D : Conv1d sur (batch, 5, 288)
-  CNN 2D : Conv2d sur (batch, 1, 5, 288) — image hauteur=5, largeur=288
+  CNN 1D : Conv1d sur (batch, 5, 12)
+  CNN 2D : Conv2d sur (batch, 1, 5, 12) — image hauteur=5, largeur=12
            kernel (1,3) → glisse uniquement sur le temps
 """
 
@@ -47,21 +47,21 @@ from metrics_diagnostics     import plot_all_diagnostics
 os.makedirs('results/cnn2d', exist_ok=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Hyperparamètres — strictement identiques au CNN 1D
+# Hyperparamètres — CONFIG UNIFIÉE ✅
 # ─────────────────────────────────────────────────────────────────────────────
 FILE_PATH        = "data/PEMS07/data.npy"
 SENSOR_IDX       = 13
-T_IN             = 12
-T_OUT            = 1
+T_IN             = 12       # ✅ identique aux autres modèles
+T_OUT            = 1        # ✅ horizon 5 min
 N_CHANNELS       = 5
 INTERVAL_MINUTES = 5
-EPOCHS           = 100
-BATCH_SIZE       = 64
-LR               = 1e-3
+EPOCHS           = 50       # ✅ uniformisé (était 100)
+BATCH_SIZE       = 64       # ✅ identique
+LR               = 1e-3    # ✅ identique
 DROPOUT          = 0.3
-PATIENCE         = 15
+PATIENCE         = 10       # ✅ uniformisé (était 15)
 CHECKPOINT       = "results/cnn2d/best_model.pt"
-SEED             = 42
+SEED             = 42       # ✅ reproductibilité
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Chargement
@@ -92,13 +92,13 @@ plot_sensor_3days(
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 3. Normalisation MinMax — PAR CAPTEUR
+# 3. Normalisation MinMax — PAR CAPTEUR (train only → pas de data leakage)
 # ─────────────────────────────────────────────────────────────────────────────
 print("\nÉTAPE 3 — Normalisation MinMax par capteur")
 data_norm, scaler = normalize_single_sensor(
     data,
     sensor_idx  = SENSOR_IDX,
-    train_ratio = 0.7
+    train_ratio = 0.7          # ✅ cohérent avec le split 70/10/20
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -112,8 +112,8 @@ temporal_feats = build_temporal_features(
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 5. Fenêtres glissantes
-#    CNN 1D : X shape = (N, 5, 288)
-#    CNN 2D : X shape = (N, 1, 5, 288)  ← ajout dim image
+#    CNN 1D : X shape = (N, 5, 12)
+#    CNN 2D : X shape = (N, 1, 5, 12)  ← ajout dim image
 # ─────────────────────────────────────────────────────────────────────────────
 print("\nÉTAPE 5 — Création des fenêtres glissantes multi-canaux")
 X, y = create_windows(
@@ -123,13 +123,13 @@ X, y = create_windows(
     T_out      = T_OUT
 )
 
-# (N, 5, 288) → (N, 1, 5, 288)
+# (N, 5, 12) → (N, 1, 5, 12)
 X_2d = X[:, np.newaxis, :, :]
 print(f"  Reshape CNN 2D : {X.shape} → {X_2d.shape}")
 print(f"  Interprétation : [batch | 1 image | {N_CHANNELS} features | {T_IN} timesteps]")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 6. Split temporel 70 / 10 / 20
+# 6. Split temporel 70 / 10 / 20 ✅
 # ─────────────────────────────────────────────────────────────────────────────
 print("\nÉTAPE 6 — Split temporel (70 / 10 / 20)")
 splits = temporal_split(X_2d, y, train_ratio=0.7, val_ratio=0.1)
@@ -138,6 +138,8 @@ splits = temporal_split(X_2d, y, train_ratio=0.7, val_ratio=0.1)
 # 7. Entraînement CNN 2D
 # ─────────────────────────────────────────────────────────────────────────────
 print("\nÉTAPE 7 — Entraînement du CNN 2D")
+print(f"  Config : T_in={T_IN} | epochs={EPOCHS} | batch={BATCH_SIZE} | "
+      f"lr={LR} | seed={SEED}")
 model, history = train_cnn2d(
     splits,
     T_in            = T_IN,
@@ -206,5 +208,9 @@ plot_all_diagnostics(
     save_dir       = "results/cnn2d",
 )
 
+# ─────────────────────────────────────────────────────────────────────────────
+# ✅ Fin
+# ─────────────────────────────────────────────────────────────────────────────
 print(f"\n✅ Pipeline terminé — Capteur {SENSOR_IDX} | "
-      f"Résultats dans results/cnn2d/")
+      f"T_in={T_IN} | epochs={EPOCHS} | seed={SEED}")
+print(f"   Résultats dans results/cnn2d/")

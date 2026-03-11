@@ -1,7 +1,8 @@
 """
 main.py
 =======
-Pipeline complet CNN 1D — Normalisation par capteur (corrigé).
+Pipeline complet CNN 1D — Normalisation par capteur.
+Config unifiée : T_in=12, epochs=50, batch=64, lr=1e-3, seed=42
 """
 
 import os
@@ -20,21 +21,21 @@ from metrics_diagnostics     import plot_all_diagnostics
 os.makedirs('results/cnn1d', exist_ok=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Hyperparamètres
+# Hyperparamètres — CONFIG UNIFIÉE ✅
 # ─────────────────────────────────────────────────────────────────────────────
 FILE_PATH        = "data/PEMS07/data.npy"
-SENSOR_IDX       = 13       # ← change ce numéro librement (0 à 882)
-T_IN             = 12
-T_OUT            = 1
+SENSOR_IDX       = 13
+T_IN             = 12       # ✅ identique aux autres modèles
+T_OUT            = 1        # ✅ horizon 5 min
 N_CHANNELS       = 5
 INTERVAL_MINUTES = 5
-EPOCHS           = 100
-BATCH_SIZE       = 64
-LR               = 1e-3
+EPOCHS           = 50       # ✅ uniformisé (était 100)
+BATCH_SIZE       = 64       # ✅ identique
+LR               = 1e-3    # ✅ identique
 DROPOUT          = 0.3
-PATIENCE         = 15
+PATIENCE         = 10       # ✅ réduit proportionnellement (50 epochs)
 CHECKPOINT       = "results/cnn1d/best_model.pt"
-SEED             = 42
+SEED             = 42       # ✅ reproductibilité
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Chargement
@@ -44,7 +45,6 @@ print("ÉTAPE 1 — Chargement des données")
 print("=" * 60)
 data = load_pems07(FILE_PATH)
 
-# Stats spécifiques au capteur sélectionné
 sensor_raw = data[:, SENSOR_IDX]
 diff       = np.diff(sensor_raw)
 print(f"\nCapteur sélectionné     : {SENSOR_IDX}")
@@ -66,14 +66,13 @@ plot_sensor_3days(
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 3. Normalisation MinMax — PAR CAPTEUR
-#    scaler a 1 seule feature → denormalize() fonctionne directement
+# 3. Normalisation MinMax — PAR CAPTEUR (train only → pas de data leakage)
 # ─────────────────────────────────────────────────────────────────────────────
 print("\nÉTAPE 3 — Normalisation MinMax par capteur")
 data_norm, scaler = normalize_single_sensor(
     data,
     sensor_idx  = SENSOR_IDX,
-    train_ratio = 0.7
+    train_ratio = 0.7          # ✅ cohérent avec le split 70/10/20
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -97,7 +96,7 @@ X, y = create_windows(
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 6. Split temporel 70 / 10 / 20
+# 6. Split temporel 70 / 10 / 20 ✅
 # ─────────────────────────────────────────────────────────────────────────────
 print("\nÉTAPE 6 — Split temporel (70 / 10 / 20)")
 splits = temporal_split(X, y, train_ratio=0.7, val_ratio=0.1)
@@ -106,6 +105,8 @@ splits = temporal_split(X, y, train_ratio=0.7, val_ratio=0.1)
 # 7. Entraînement
 # ─────────────────────────────────────────────────────────────────────────────
 print("\nÉTAPE 7 — Entraînement du CNN 1D")
+print(f"  Config : T_in={T_IN} | epochs={EPOCHS} | batch={BATCH_SIZE} | "
+      f"lr={LR} | seed={SEED}")
 model, history = train_cnn(
     splits,
     T_in            = T_IN,
@@ -158,7 +159,6 @@ print("\nÉTAPE 9 — Métriques complètes & diagnostics")
 
 y_true_norm = splits["y_test"]   # shape (N, 1)
 
-# ── Dénormalisation — scaler mono-capteur (1 feature) ───────────────────────
 def denormalize(y_norm, scaler):
     """Dénormalise avec scaler mono-capteur MinMax."""
     return scaler.inverse_transform(
@@ -168,7 +168,6 @@ def denormalize(y_norm, scaler):
 y_true_denorm = denormalize(y_true_norm, scaler)
 y_pred_denorm = denormalize(y_pred_norm, scaler)
 
-# Vérification rapide
 print(f"\n  Vérification dénormalisation capteur {SENSOR_IDX} :")
 print(f"  y_true — min={y_true_denorm.min():.1f} | "
       f"max={y_true_denorm.max():.1f} | "
@@ -190,4 +189,5 @@ plot_all_diagnostics(
 # ✅ Fin
 # ─────────────────────────────────────────────────────────────────────────────
 print(f"\n✅ Pipeline terminé — Capteur {SENSOR_IDX} | "
-      f"Résultats dans results/cnn1d/")
+      f"T_in={T_IN} | epochs={EPOCHS} | seed={SEED}")
+print(f"   Résultats dans results/cnn1d/")

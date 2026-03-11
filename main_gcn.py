@@ -1,32 +1,38 @@
+# main_gcn.py — GCN pur (sans LSTM)
+# Config unifiée — figures sauvegardées dans results/gcn/
+
+import os
 import torch
 import torch.nn as nn
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import os
+from scipy import stats
 from torch.utils.data import DataLoader, TensorDataset
+from sklearn.metrics import mean_squared_error, mean_absolute_error
 
-
-# ──────────────────────────────────────────────
-# CONFIG
-# ──────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════
+# CONFIG — unifiée
+# ═══════════════════════════════════════════════════════════
 class Config:
     def __init__(self):
-        self.file_path    = r"data/PEMS07"
+        self.file_path      = r"data/PEMS07"
         self.adjacency_file = os.path.join(self.file_path, "PEMS07.csv")
-        self.signal_file    = os.path.join(self.file_path, "PEMS07_signal.npz")
-        self.num_nodes    = 50
-        self.seq_length   = 12
-        self.pred_length  = 2
-        self.batch_size   = 32
-        self.epochs       = 30
-        self.learning_rate = 0.001
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.signal_file    = os.path.join(self.file_path, "data.npy")   # ✅ data.npy
+        self.num_nodes      = 50
+        self.seq_length     = 12       # ✅ T_in = 12
+        self.pred_length    = 1        # ✅ horizon = 5 min (au lieu de 2)
+        self.batch_size     = 64       # ✅ identique aux autres
+        self.epochs         = 50       # ✅ uniformisé
+        self.learning_rate  = 1e-3     # ✅ identique
+        self.hidden_dim     = 64
+        self.seed           = 42       # ✅ reproductibilité
+        self.out_dir        = "results/gcn"
+        self.device         = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-
-# ──────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════
 # DATA LOADER
-# ──────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════
 class TrafficDataLoader:
     def __init__(self, config):
         self.config = config
@@ -34,425 +40,390 @@ class TrafficDataLoader:
         self._max = None
 
     def load_adjacency_matrix(self):
-        df = pd.read_csv(self.config.adjacency_file)
-        # selected_nodes doit être chargé avant (via load_traffic_data)
+        df  = pd.read_csv(self.config.adjacency_file)
         sel = self.selected_nodes
         n   = len(sel)
-        # Mapping nœud original → index local
         orig_to_loc = {orig: loc for loc, orig in enumerate(sel)}
 
-        adj_matrix      = np.zeros((n, n))
-        distance_matrix = np.zeros((n, n))
-
+        adj_matrix = np.zeros((n, n))
         for _, row in df.iterrows():
-            i, j, distance = int(row['from']), int(row['to']), float(row['cost'])
+            i, j = int(row['from']), int(row['to'])
             if i in orig_to_loc and j in orig_to_loc:
                 li, lj = orig_to_loc[i], orig_to_loc[j]
                 adj_matrix[li, lj] = 1
                 adj_matrix[lj, li] = 1
-                distance_matrix[li, lj] = distance
-                distance_matrix[lj, li] = distance
-
-        return adj_matrix, distance_matrix
+        return adj_matrix
 
     def load_traffic_data(self):
-        full_data = np.load(self.config.signal_file)
+        # ✅ data.npy — tableau direct (pas de clé ['data'])
+        full_data = np.load(self.config.signal_file)          # (28224, 883, 1) ou (28224, 883)
+        if full_data.ndim == 2:
+            full_data = full_data[:, :, np.newaxis]           # → (28224, 883, 1)
 
-
-        # Nœuds obligatoires : 537, 13, 864
         required_nodes = [13, 537, 864]
-        # Compléter avec d'autres nœuds jusqu'à num_nodes=50
-        other_nodes = [n for n in range(883)
-                       if n not in required_nodes][:self.config.num_nodes - len(required_nodes)]
-        self.selected_nodes = required_nodes + other_nodes  # liste de 50 indices
-        # Sauvegarder le mapping index_local → index_original
-        self.node_local_idx = {orig: loc for loc, orig in enumerate(self.selected_nodes)}
+        other_nodes    = [n for n in range(883)
+                          if n not in required_nodes][:self.config.num_nodes - len(required_nodes)]
+        self.selected_nodes  = required_nodes + other_nodes
+        self.node_local_idx  = {orig: loc for loc, orig in enumerate(self.selected_nodes)}
+        return full_data[:, self.selected_nodes, :]           # (28224, 50, 1)
 
-        return full_data[:, self.selected_nodes, :]   # (28224, 50, 1)
-
-    def prepare_sequences(self, data, seq_length=None, pred_length=None):
-        if seq_length  is None: seq_length  = self.config.seq_length
-        if pred_length is None: pred_length = self.config.pred_length
+    def prepare_sequences(self, data):
+        seq_length  = self.config.seq_length
+        pred_length = self.config.pred_length
         sequences, targets = [], []
         for i in range(len(data) - seq_length - pred_length + 1):
-            sequences.append(data[i : i+seq_length,           :, 0:1])
-            targets.append  (data[i+seq_length : i+seq_length+pred_length, :, 0:1])
+            sequences.append(data[i:i+seq_length,                        :, 0:1])
+            targets.append  (data[i+seq_length:i+seq_length+pred_length, :, 0:1])
         return np.array(sequences), np.array(targets)
 
     def create_data_loaders(self):
-        # ⚠️ Charger traffic EN PREMIER pour initialiser self.selected_nodes
-        traffic_data   = self.load_traffic_data()   # (28224, 50, 1)
-        adj_matrix, _  = self.load_adjacency_matrix()
+        traffic_data  = self.load_traffic_data()
+        adj_matrix    = self.load_adjacency_matrix()
 
-        # Normalisation [-1, 1]
+        # Normalisation [-1, 1] par nœud
         self._max = traffic_data.max(axis=(0, 1), keepdims=True)
         self._min = traffic_data.min(axis=(0, 1), keepdims=True)
+        traffic_norm = 2. * (traffic_data - self._min) / (self._max - self._min + 1e-8) - 1.
 
-        def normalize(x):
-            x = (x - self._min) / (self._max - self._min)
-            return 2. * x - 1.
+        X, y = self.prepare_sequences(traffic_norm)
 
-        traffic_data_norm = normalize(traffic_data)
-
-        X, y = self.prepare_sequences(traffic_data_norm)
-
-        train_size = int(0.6 * len(X))
-        val_size   = int(0.2 * len(X))
-
-        X_train, y_train = X[:train_size],                      y[:train_size]
-        X_val,   y_val   = X[train_size:train_size+val_size],   y[train_size:train_size+val_size]
-        X_test,  y_test  = X[train_size+val_size:],             y[train_size+val_size:]
+        # ✅ Split 70/10/20
+        n          = len(X)
+        train_end  = int(0.7 * n)
+        val_end    = int(0.8 * n)
 
         def make_loader(Xd, yd, shuffle):
             ds = TensorDataset(torch.FloatTensor(Xd), torch.FloatTensor(yd))
             return DataLoader(ds, batch_size=self.config.batch_size, shuffle=shuffle)
 
-        return (make_loader(X_train, y_train, True),
-                make_loader(X_val,   y_val,   False),
-                make_loader(X_test,  y_test,  False),
+        return (make_loader(X[:train_end],          y[:train_end],          True),
+                make_loader(X[train_end:val_end],   y[train_end:val_end],   False),
+                make_loader(X[val_end:],            y[val_end:],            False),
                 adj_matrix,
-                traffic_data)          # ← données brutes pour la visu
+                traffic_data)
 
-
-# ──────────────────────────────────────────────
-# MODÈLE  :  GCN uniquement  (pas de LSTM)
-# ──────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════
+# MODÈLE GCN
+# ═══════════════════════════════════════════════════════════
 class PureGCN(nn.Module):
-    """
-    GCN pur (sans LSTM).
-    Architecture :
-        Pour chaque pas de temps  →  2 couches GCN
-        Aplatissement temporel    →  concaténation des seq_length sorties
-        MLP final                 →  prédiction (pred_length) par nœud
-    """
     def __init__(self, num_nodes, input_dim, hidden_dim,
                  output_dim, seq_length, adj_matrix):
         super().__init__()
-        self.num_nodes  = num_nodes
-        self.hidden_dim = hidden_dim
-        self.output_dim = output_dim
         self.seq_length = seq_length
 
         adj_norm = self._normalize_adj(adj_matrix)
         self.register_buffer('adj', torch.FloatTensor(adj_norm))
 
-        # Couches GCN partagées sur chaque pas de temps
-        self.gcn1 = nn.Linear(input_dim,  hidden_dim)
-        self.gcn2 = nn.Linear(hidden_dim, hidden_dim)
-
-        # MLP final : (seq_length * hidden_dim) → output_dim
-        self.fc1 = nn.Linear(seq_length * hidden_dim, hidden_dim)
-        self.fc2 = nn.Linear(hidden_dim, output_dim)
-
+        self.gcn1   = nn.Linear(input_dim,  hidden_dim)
+        self.gcn2   = nn.Linear(hidden_dim, hidden_dim)
+        self.fc1    = nn.Linear(seq_length * hidden_dim, hidden_dim)
+        self.fc2    = nn.Linear(hidden_dim, output_dim)
         self.dropout = nn.Dropout(0.2)
 
     @staticmethod
     def _normalize_adj(adj):
         adj = adj + np.eye(adj.shape[0])
         d   = np.sum(adj, axis=1)
-        d_inv_sqrt = np.power(d, -0.5).flatten()
-        d_inv_sqrt[np.isinf(d_inv_sqrt)] = 0.
-        D = np.diag(d_inv_sqrt)
+        d_inv = np.power(d, -0.5)
+        d_inv[np.isinf(d_inv)] = 0.
+        D = np.diag(d_inv)
         return D @ adj @ D
 
     def forward(self, x):
-        # x : (batch, seq_len, num_nodes, input_dim)
-        batch_size, seq_len, num_nodes, _ = x.shape
         gcn_outs = []
-
-        for t in range(seq_len):
-            xt = x[:, t, :, :]                                        # (B, N, F)
-            # adj : (N, N)  @ xt : (B, N, F)  → utiliser einsum
-            ax = torch.einsum('nm,bmf->bnf', self.adj, xt)            # (B, N, F)
-            h  = torch.relu(self.gcn1(ax))                            # (B, N, H)
-            ah = torch.einsum('nm,bmh->bnh', self.adj, h)             # (B, N, H)
-            h  = torch.relu(self.gcn2(ah))                            # (B, N, H)
+        for t in range(self.seq_length):
+            xt = x[:, t, :, :]
+            h  = torch.relu(self.gcn1(torch.einsum('nm,bmf->bnf', self.adj, xt)))
+            h  = torch.relu(self.gcn2(torch.einsum('nm,bmh->bnh', self.adj, h)))
             gcn_outs.append(h)
-
-        # Concaténer sur la dimension temporelle → (B, N, seq_len * H)
         h_cat = torch.cat(gcn_outs, dim=-1)
+        out   = torch.relu(self.fc1(self.dropout(h_cat)))
+        return self.fc2(out)   # (B, N, pred_length)
 
-        # MLP par nœud
-        out = torch.relu(self.fc1(self.dropout(h_cat)))          # (B, N, H)
-        out = self.fc2(out)                                       # (B, N, output_dim)
-        return out   # (batch, num_nodes, pred_length)
-
-
-# ──────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════
 # ENTRAÎNEMENT
-# ──────────────────────────────────────────────
-class TrafficPredictor:
-    def __init__(self, config):
-        self.config = config
-        self.device = config.device
+# ═══════════════════════════════════════════════════════════
+def train_model(config, train_loader, val_loader, adj_matrix):
+    model = PureGCN(
+        num_nodes  = config.num_nodes,
+        input_dim  = 1,
+        hidden_dim = config.hidden_dim,
+        output_dim = config.pred_length,
+        seq_length = config.seq_length,
+        adj_matrix = adj_matrix
+    ).to(config.device)
 
-    def train_model(self, train_loader, val_loader, adj_matrix):
-        model = PureGCN(
-            num_nodes  = self.config.num_nodes,
-            input_dim  = 1,
-            hidden_dim = 64,
-            output_dim = self.config.pred_length,
-            seq_length = self.config.seq_length,
-            adj_matrix = adj_matrix
-        ).to(self.device)
+    criterion  = nn.MSELoss()
+    optimizer  = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
+    scheduler  = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='min', factor=0.5, patience=5)
 
-        criterion = nn.MSELoss()
-        optimizer = torch.optim.Adam(model.parameters(), lr=self.config.learning_rate)
+    train_losses, val_losses = [], []
+    best_val  = float('inf')
+    best_state = None
 
-        train_losses, val_losses = [], []
-        print(f"\nEntraînement GCN (sans LSTM) sur {self.device}")
+    print(f"\nEntraînement GCN sur {config.device}")
+    print(f"  Nodes={config.num_nodes} | T_in={config.seq_length} | "
+          f"T_out={config.pred_length} | epochs={config.epochs}\n")
 
-        for epoch in range(self.config.epochs):
-            # --- Train ---
-            model.train()
-            train_loss = 0.0
-            for batch_x, batch_y in train_loader:
-                batch_x = batch_x.to(self.device)
-                batch_y = batch_y.to(self.device)
+    for epoch in range(config.epochs):
+        model.train()
+        t_loss = 0.0
+        for bx, by in train_loader:
+            bx, by = bx.to(config.device), by.to(config.device)
+            optimizer.zero_grad()
+            out = model(bx)
+            if by.dim() == 4: by = by.squeeze(-1)
+            by  = by.permute(0, 2, 1)
+            loss = criterion(out, by)
+            loss.backward()
+            optimizer.step()
+            t_loss += loss.item()
 
-                optimizer.zero_grad()
-                outputs = model(batch_x)  # (B, N, pred_length)
+        avg_train = t_loss / len(train_loader)
+        train_losses.append(avg_train)
 
-                # batch_y : (B, pred_length, N, 1) → (B, N, pred_length)
-                if batch_y.dim() == 4:
-                    batch_y = batch_y.squeeze(-1)          # (B, pred_length, N)
-                batch_y = batch_y.permute(0, 2, 1)         # (B, N, pred_length)
-
-                loss = criterion(outputs, batch_y)
-                loss.backward()
-                optimizer.step()
-                train_loss += loss.item()
-
-            avg_train = train_loss / len(train_loader)
-            train_losses.append(avg_train)
-
-            # --- Val ---
-            model.eval()
-            val_loss = 0.0
-            with torch.no_grad():
-                for batch_x, batch_y in val_loader:
-                    batch_x = batch_x.to(self.device)
-                    batch_y = batch_y.to(self.device)
-                    outputs = model(batch_x)
-                    if batch_y.dim() == 4:
-                        batch_y = batch_y.squeeze(-1)
-                    batch_y = batch_y.permute(0, 2, 1)
-                    val_loss += criterion(outputs, batch_y).item()
-
-            avg_val = val_loss / len(val_loader)
-            val_losses.append(avg_val)
-            print(f"  Epoch {epoch+1}/{self.config.epochs} "
-                  f"| Train Loss: {avg_train:.4f} | Val Loss: {avg_val:.4f}")
-
-        return model, train_losses, val_losses
-
-    # ── Inférence sur test_loader → (T_test, N, 1) ──
-    def predict(self, model, test_loader):
         model.eval()
-        all_preds  = []
-        all_truths = []
+        v_loss = 0.0
         with torch.no_grad():
-            for batch_x, batch_y in test_loader:
-                batch_x = batch_x.to(self.device)
-                out = model(batch_x)                        # (B, N, pred_length=2)
-                # On garde le 1er pas prédit (t+5min) → (B, N, 1)
-                all_preds.append(out[:, :, 0:1].cpu().numpy())
+            for bx, by in val_loader:
+                bx, by = bx.to(config.device), by.to(config.device)
+                out = model(bx)
+                if by.dim() == 4: by = by.squeeze(-1)
+                by  = by.permute(0, 2, 1)
+                v_loss += criterion(out, by).item()
 
-                # Vérité terrain : (B, pred_length, N, 1) → (B, N, pred_length)
-                if batch_y.dim() == 4:
-                    batch_y = batch_y.squeeze(-1)
-                batch_y = batch_y.permute(0, 2, 1)         # (B, N, pred_length)
-                all_truths.append(batch_y[:, :, 0:1].cpu().numpy())
+        avg_val = v_loss / len(val_loader)
+        val_losses.append(avg_val)
+        scheduler.step(avg_val)
 
-        preds  = np.concatenate(all_preds,  axis=0)        # (T_test, N, 1)
-        truths = np.concatenate(all_truths, axis=0)        # (T_test, N, 1)
-        return preds, truths
+        if avg_val < best_val:
+            best_val   = avg_val
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
 
-    # ── Calcul RMSE / MAE / MAPE (espace dénormalisé) ──
-    def evaluate(self, preds, truths, _min, _max):
-        """
-        preds, truths : (T_test, N, pred_length) en espace normalisé [-1, 1]
-        Dénormalise avant de calculer les métriques.
-        """
-        def denorm(x):
-            return (x + 1.) / 2. * (_max - _min) + _min
+        print(f"  Epoch {epoch+1:02d}/{config.epochs} "
+              f"| Train: {avg_train:.6f} | Val: {avg_val:.6f}")
 
-        p = denorm(preds)    # (T_test, N, pred_length)
-        t = denorm(truths)   # (T_test, N, pred_length)
+    model.load_state_dict(best_state)
+    torch.save(model.state_dict(), os.path.join(config.out_dir, "best_model.pt"))
+    print(f"\n✅ Modèle sauvegardé → {config.out_dir}/best_model.pt")
+    return model, train_losses, val_losses
 
-        mae  = np.mean(np.abs(p - t))
-        rmse = np.sqrt(np.mean((p - t) ** 2))
-        mask = t != 0
-        mape = np.mean(np.abs((p[mask] - t[mask]) / t[mask])) * 100
+# ═══════════════════════════════════════════════════════════
+# PRÉDICTION & MÉTRIQUES
+# ═══════════════════════════════════════════════════════════
+def predict(model, test_loader, device):
+    model.eval()
+    preds, truths = [], []
+    with torch.no_grad():
+        for bx, by in test_loader:
+            out = model(bx.to(device))
+            preds.append(out[:, :, 0:1].cpu().numpy())
+            if by.dim() == 4: by = by.squeeze(-1)
+            by = by.permute(0, 2, 1)
+            truths.append(by[:, :, 0:1].cpu().numpy())
+    return np.concatenate(preds, axis=0), np.concatenate(truths, axis=0)
 
-        print("\n" + "="*50)
-        print("    MÉTRIQUES SUR LE TEST SET — GCN")
-        print("="*50)
-        print(f"  Horizon prédit : {self.config.pred_length} pas "
-              f"({self.config.pred_length * 5} min)")
-        print(f"  MAE  : {mae:.4f}")
-        print(f"  RMSE : {rmse:.4f}")
-        print(f"  MAPE : {mape:.2f} %")
-        print("="*50 + "\n")
+def denorm(x, _min, _max):
+    return (x + 1.) / 2. * (_max - _min) + _min
 
-        return {'MAE': mae, 'RMSE': rmse, 'MAPE': mape}
+def compute_metrics(p, t):
+    mae  = mean_absolute_error(t.flatten(), p.flatten())
+    rmse = np.sqrt(mean_squared_error(t.flatten(), p.flatten()))
+    mask = t.flatten() != 0
+    mape = np.mean(np.abs((t.flatten()[mask] - p.flatten()[mask])
+                          / t.flatten()[mask])) * 100
+    ss_res = np.sum((t.flatten() - p.flatten()) ** 2)
+    ss_tot = np.sum((t.flatten() - t.mean()) ** 2)
+    r2     = 1 - ss_res / ss_tot
+    return {"MAE": mae, "RMSE": rmse, "MAPE": mape, "R2": r2}
 
-
-# ──────────────────────────────────────────────
-# VISUALISATION  :  Réel vs Prédit
-# ──────────────────────────────────────────────
-class GraphVisualizer:
-    def __init__(self, config):
-        self.config = config
-
-    def plot_traffic_flow_one_day(self, traffic_data, loader,
-                                   predictions=None, _min=None, _max=None):
-        """
-        3 graphes séparés (capteurs 537, 13, 864).
-        Chaque graphe : courbe réelle (pleine) + courbe prédite (pointillée).
-        predictions : (T_test, N, 1) en espace normalisé — pred_length=2 (10 min).
-        """
-        orig_labels  = [537, 13, 864]
-        node_indices = [loader.node_local_idx[n] for n in orig_labels]
-        time_points  = min(288, traffic_data.shape[0])
-
-        # ── Dénormalisation des prédictions ──────────────────────────────
-        pred_raw = None
-        if predictions is not None and _min is not None and _max is not None:
-            pred_raw = (predictions + 1.) / 2. * (_max - _min) + _min  # (T_test, N, 1)
-
-        fig, axes = plt.subplots(3, 1, figsize=(16, 14))
-        fig.patch.set_facecolor('#0d1117')
-
-        colors_real = ['#00c8ff', '#00ff9f', '#ff6b6b']
-        colors_pred = ['#ff8800', '#ffdd00', '#cc44ff']
-
-        hour_markers = np.arange(0, 288, 12)
-        hour_labels  = [f'{h // 12:02d}:00' for h in hour_markers]
-
-        for idx, (node_idx, orig_label, ax) in enumerate(zip(node_indices, orig_labels, axes)):
-            ax.set_facecolor('#161b22')
-
-            # ── Courbe réelle ──
-            flow_real = traffic_data[:time_points, node_idx, 0]
-            ax.plot(range(time_points), flow_real,
-                    label='Réel', color=colors_real[idx],
-                    alpha=0.9, linewidth=1.8, zorder=3)
-
-            # ── Courbe prédite : T_test points, décalés de seq_length ──
-            if pred_raw is not None:
-                pred_len  = min(time_points, pred_raw.shape[0])
-                flow_pred = pred_raw[:pred_len, node_idx, 0]
-                offset    = self.config.seq_length   # décalage de 12 pas
-                x_pred    = np.arange(offset, offset + pred_len)
-                ax.plot(x_pred, flow_pred,
-                        label='Prédit (GCN — t+5min)',
-                        color=colors_pred[idx],
-                        alpha=0.85, linewidth=1.8,
-                        linestyle='--', zorder=4)
-
-            # ── Style ──
-            ax.set_title(f'Capteur {orig_label}',
-                         color='white', fontsize=13, fontweight='bold', pad=8)
-            ax.set_xlabel('Heure de la journée', color='#8b949e', fontsize=10)
-            ax.set_ylabel('Flow de trafic',       color='#8b949e', fontsize=10)
-            ax.tick_params(colors='#8b949e', labelsize=9)
-            ax.set_xticks(hour_markers)
-            ax.set_xticklabels(hour_labels, rotation=45, color='#8b949e')
-            ax.grid(True, alpha=0.15, color='#30363d', linestyle='--')
-            for spine in ['bottom', 'left']:
-                ax.spines[spine].set_color('#30363d')
-            ax.spines['top'].set_visible(False)
-            ax.spines['right'].set_visible(False)
-            ax.set_xlim(0, time_points - 1)
-            ax.legend(loc='upper right',
-                      facecolor='#1c2128', edgecolor='#30363d',
-                      labelcolor='white', fontsize=10, framealpha=0.9)
-
-        fig.suptitle('Flow de Trafic — 1 Jour | Capteurs 537 · 13 · 864\n'
-                     'GCN (sans LSTM) — pred_length=2 (10 min)',
-                     color='white', fontsize=15, fontweight='bold', y=1.01)
-        plt.tight_layout()
-        plt.show()
-
-    def plot_loss_curves(self, train_losses, val_losses):
-        """Affiche la courbe de Train Loss et Val Loss par epoch."""
-        epochs = range(1, len(train_losses) + 1)
-
-        fig, ax = plt.subplots(figsize=(10, 5))
-        fig.patch.set_facecolor('#0d1117')
-        ax.set_facecolor('#161b22')
-
-        # Courbes
-        ax.plot(epochs, train_losses,
-                color='#00c8ff', linewidth=2.2, marker='o',
-                markersize=6, label='Train Loss', zorder=3)
-        ax.plot(epochs, val_losses,
-                color='#ff6b6b', linewidth=2.2, marker='s',
-                markersize=6, label='Val Loss', linestyle='--', zorder=4)
-
-        # Annotation valeur finale
-        ax.annotate(f"{train_losses[-1]:.4f}",
-                    xy=(epochs[-1], train_losses[-1]),
-                    xytext=(8, 6), textcoords='offset points',
-                    color='#00c8ff', fontsize=9)
-        ax.annotate(f"{val_losses[-1]:.4f}",
-                    xy=(epochs[-1], val_losses[-1]),
-                    xytext=(8, -12), textcoords='offset points',
-                    color='#ff6b6b', fontsize=9)
-
-        # Style
-        ax.set_title('Courbe de Loss — GCN (sans LSTM)',
-                     color='white', fontsize=13, fontweight='bold', pad=10)
-        ax.set_xlabel('Epoch', color='#8b949e', fontsize=11)
-        ax.set_ylabel('MSE Loss', color='#8b949e', fontsize=11)
-        ax.tick_params(colors='#8b949e', labelsize=9)
-        ax.set_xticks(list(epochs))
-        ax.grid(True, alpha=0.15, color='#30363d', linestyle='--')
-        for spine in ['bottom', 'left']:
-            ax.spines[spine].set_color('#30363d')
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-        ax.legend(facecolor='#1c2128', edgecolor='#30363d',
-                  labelcolor='white', fontsize=10, framealpha=0.9)
-
-        fig.patch.set_facecolor('#0d1117')
-        plt.tight_layout()
-        plt.show()
-
-
-# ──────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════
 # PIPELINE PRINCIPAL
-# ──────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════
 if __name__ == "__main__":
+    import random
     config = Config()
+    random.seed(config.seed)
+    np.random.seed(config.seed)
+    torch.manual_seed(config.seed)
+    os.makedirs(config.out_dir, exist_ok=True)
 
-    # 1. Chargement des données
+    # ── 1. Données ────────────────────────────────────────
     loader = TrafficDataLoader(config)
     train_loader, val_loader, test_loader, adj_matrix, traffic_data = \
         loader.create_data_loaders()
 
-    # 2. Entraînement GCN
-    predictor = TrafficPredictor(config)
-    model, train_losses, val_losses = predictor.train_model(
-        train_loader, val_loader, adj_matrix
-    )
+    # ── 2. Entraînement ───────────────────────────────────
+    model, train_losses, val_losses = train_model(
+        config, train_loader, val_loader, adj_matrix)
 
-    # 3. Courbe de loss
-    visualizer = GraphVisualizer(config)
-    visualizer.plot_loss_curves(train_losses, val_losses)
+    # ── 3. Prédictions & métriques ────────────────────────
+    preds_norm, truths_norm = predict(model, test_loader, config.device)
 
-    # 4. Prédiction sur le test set
-    predictions, truths = predictor.predict(model, test_loader)  # (T_test, 50, 1)
+    # Dénormaliser — _min/_max shape (1,1,1) ou (1, N, 1)
+    _min = loader._min
+    _max = loader._max
+    preds_r  = denorm(preds_norm,  _min, _max)   # (T_test, N, 1)
+    truths_r = denorm(truths_norm, _min, _max)
 
-    # 5. Métriques RMSE / MAE / MAPE
-    metrics = predictor.evaluate(predictions, truths, loader._min, loader._max)
+    # Capteur cible = index local de capteur 13
+    idx13    = loader.node_local_idx[13]
+    p13      = preds_r[:,  idx13, 0]
+    t13      = truths_r[:, idx13, 0]
+    res13    = t13 - p13
 
-    # 6. Visualisation Réel vs Prédit pour capteurs 537, 13, 864
-    visualizer.plot_traffic_flow_one_day(
-        traffic_data,
-        loader=loader,
-        predictions=predictions,
-        _min=loader._min,
-        _max=loader._max
-    )
+    metrics = compute_metrics(preds_r, truths_r)
+
+    print(f"\n{'='*50}")
+    print(f"  MÉTRIQUES GCN — tous nœuds (dénormalisé)")
+    print(f"{'='*50}")
+    print(f"  MAE  : {metrics['MAE']:.4f} veh/h")
+    print(f"  RMSE : {metrics['RMSE']:.4f} veh/h")
+    print(f"  MAPE : {metrics['MAPE']:.2f} %")
+    print(f"  R²   : {metrics['R2']:.4f}")
+    print(f"{'='*50}\n")
+
+    OUT = config.out_dir
+
+    # ── Fig 1 : Courbe de loss ────────────────────────────
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ep = range(1, len(train_losses)+1)
+    ax.plot(ep, train_losses, label="Train Loss", color="#2196F3", linewidth=2)
+    ax.plot(ep, val_losses,   label="Val Loss",   color="#F44336", linewidth=2, linestyle="--")
+    best_ep = int(np.argmin(val_losses)) + 1
+    ax.axvline(best_ep, color="green", linestyle=":", linewidth=1.5,
+               label=f"Best epoch={best_ep}")
+    ax.set_title("Courbe de Loss — GCN")
+    ax.set_xlabel("Epoch"); ax.set_ylabel("MSE Loss")
+    ax.legend(); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/01_loss.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 01_loss.png")
+
+    # ── Fig 2 : Prédictions capteur 13 ───────────────────
+    fig, ax = plt.subplots(figsize=(14, 5))
+    N = min(576, len(t13))
+    ax.plot(t13[:N], label="Réel",   color="black",   linewidth=1.2)
+    ax.plot(p13[:N], label="Prédit", color="#2196F3",  linewidth=1.2)
+    ax.set_title(f"GCN — Prédictions capteur 13 (dénormalisé)")
+    ax.set_xlabel("Pas de temps"); ax.set_ylabel("Débit (veh/h)")
+    ax.legend(); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/02_predictions.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 02_predictions.png")
+
+    # ── Fig 3 : Zoom 200 points ───────────────────────────
+    fig, ax = plt.subplots(figsize=(12, 4))
+    N = min(200, len(t13))
+    ax.plot(t13[:N], label="Réel",   color="black",  linewidth=1.5)
+    ax.plot(p13[:N], label="Prédit", color="#F44336", linewidth=1.5, linestyle="--")
+    ax.set_title("GCN — Zoom 200 points (capteur 13)")
+    ax.set_xlabel("Pas de temps"); ax.set_ylabel("Débit (veh/h)")
+    ax.legend(); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/03_prediction_zoom.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 03_prediction_zoom.png")
+
+    # ── Fig 4 : Scatter ───────────────────────────────────
+    m13 = compute_metrics(p13.reshape(-1,1), t13.reshape(-1,1))
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.scatter(t13, p13, alpha=0.3, s=5, color="#2196F3")
+    mn, mx = t13.min(), t13.max()
+    ax.plot([mn, mx], [mn, mx], "r--", linewidth=1.5, label="Parfait")
+    ax.set_title(f"Scatter Réel vs Prédit — GCN (R²={m13['R2']:.4f})")
+    ax.set_xlabel("Réel (veh/h)"); ax.set_ylabel("Prédit (veh/h)")
+    ax.legend(); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/04_scatter.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 04_scatter.png")
+
+    # ── Fig 5 : Résidus dans le temps ────────────────────
+    fig, ax = plt.subplots(figsize=(14, 4))
+    ax.plot(res13, color="#9C27B0", linewidth=0.8, alpha=0.7)
+    ax.axhline(0,            color="black", linewidth=1.0, linestyle="--")
+    ax.axhline(res13.mean(), color="red",   linewidth=1.2, linestyle="--",
+               label=f"μ={res13.mean():.2f} veh/h")
+    ax.set_title(f"Résidus GCN — capteur 13 (σ={res13.std():.2f} veh/h)")
+    ax.set_xlabel("Pas de temps"); ax.set_ylabel("Erreur (veh/h)")
+    ax.legend(); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/05_residuals.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 05_residuals.png")
+
+    # ── Fig 6 : Distribution résidus ─────────────────────
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.hist(res13, bins=60, color="#2196F3", alpha=0.7, edgecolor="white")
+    ax.axvline(0,            color="black", linewidth=1.5, linestyle="--")
+    ax.axvline(res13.mean(), color="red",   linewidth=1.5, linestyle="--",
+               label=f"μ={res13.mean():.2f}")
+    ax.set_title("Distribution des résidus — GCN")
+    ax.set_xlabel("Erreur (veh/h)"); ax.set_ylabel("Fréquence")
+    ax.legend(); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/06_residuals_distribution.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 06_residuals_distribution.png")
+
+    # ── Fig 7 : ACF résidus ───────────────────────────────
+    from statsmodels.graphics.tsaplots import plot_acf
+    fig, ax = plt.subplots(figsize=(10, 4))
+    plot_acf(res13, lags=48, ax=ax, color="#2196F3", alpha=0.05)
+    ax.set_title("ACF Résidus — GCN (lags 0–48)")
+    ax.set_xlabel("Lag"); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/07_residuals_acf.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 07_residuals_acf.png")
+
+    # ── Fig 8 : MAE par heure ─────────────────────────────
+    n_test   = len(t13)
+    n_total  = len(traffic_data) - config.seq_length - config.pred_length + 1
+    val_end  = int(0.8 * n_total)
+    hours    = np.array([(val_end + i) % 288 // 12 for i in range(n_test)])
+
+    mae_by_hour = [mean_absolute_error(t13[hours==h], p13[hours==h])
+                   if (hours==h).sum() > 0 else 0 for h in range(24)]
+
+    fig, ax = plt.subplots(figsize=(12, 4))
+    ax.bar(range(24), mae_by_hour, color="#F44336", alpha=0.8, edgecolor="white")
+    ax.set_title("MAE par heure — GCN (capteur 13)")
+    ax.set_xlabel("Heure"); ax.set_ylabel("MAE (veh/h)")
+    ax.set_xticks(range(24)); ax.grid(True, alpha=0.3, axis="y")
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/08_mae_by_hour.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 08_mae_by_hour.png")
+
+    # ── Fig 9 : Q-Q Plot ──────────────────────────────────
+    fig, ax = plt.subplots(figsize=(6, 6))
+    (osm, osr), (slope, intercept, r) = stats.probplot(res13, dist="norm")
+    ax.scatter(osm, osr, alpha=0.4, s=5, color="#2196F3")
+    ax.plot(osm, slope * np.array(osm) + intercept, "r--", linewidth=1.5)
+    ax.set_title(f"Q-Q Plot Résidus — GCN (R={r:.3f})")
+    ax.set_xlabel("Quantiles théoriques"); ax.set_ylabel("Quantiles observés")
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/09_qq_residuals.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 09_qq_residuals.png")
+
+    # ── Fig 10 : GCN vs Baseline ──────────────────────────
+    baseline_mae  = mean_absolute_error(t13[1:], t13[:-1])
+    baseline_rmse = np.sqrt(mean_squared_error(t13[1:], t13[:-1]))
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+    for ax, (name, gcn_v, base_v) in zip(axes, [
+        ("MAE (veh/h)",  m13["MAE"],  baseline_mae),
+        ("RMSE (veh/h)", m13["RMSE"], baseline_rmse),
+    ]):
+        bars = ax.bar(["Baseline", "GCN"], [base_v, gcn_v],
+                      color=["#9E9E9E", "#2196F3"], alpha=0.85, edgecolor="white")
+        ax.set_title(name); ax.set_ylabel(name); ax.grid(True, alpha=0.3, axis="y")
+        for bar, v in zip(bars, [base_v, gcn_v]):
+            ax.text(bar.get_x() + bar.get_width()/2, v + 0.5,
+                    f"{v:.2f}", ha="center", fontsize=11, fontweight="bold")
+    fig.suptitle("GCN vs Baseline — Capteur 13", fontsize=13)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/10_error_comparison.png", dpi=150, bbox_inches="tight")
+    plt.close(); print("✅ 10_error_comparison.png")
+
+    print(f"\n✅ {OUT}/ — 10 figures + modèle sauvegardés")
+    print(f"   MAE={metrics['MAE']:.2f} | RMSE={metrics['RMSE']:.2f} | "
+          f"MAPE={metrics['MAPE']:.2f}% | R²={metrics['R2']:.4f}")
